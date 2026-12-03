@@ -5283,7 +5283,7 @@ function saveEditWO(id){
   } else {
     state.trucks.forEach(t=>{
       const stop=t.stops.find(s=>s.woId===id);
-      if(stop){stop.delivery=wo.delivery;stop.customer=wo.customer;stop.notes=wo.notes;stop.zone=wo.zone;stop.cityst=wo.cityst;}
+      if(stop){stop.delivery=wo.delivery;stop.customer=wo.customer;stop.notes=wo.notes;stop.zone=wo.zone;stop.address=wo.address;stop.cityst=wo.cityst;}
     });
   }
   const newItems=getLIs();
@@ -9471,6 +9471,16 @@ function printTruck(truckId, filterDay){
       }
       const wo = state.wos.find(w=>w.id===s.woId)||{};
       const liveCust = wo.customer ? findCustForWO(wo) : null; // branch-aware (multi-location customers)
+      // Print the customer's CURRENT address from Customer Admin, not the
+      // copy snapshotted onto the stop when it was created — that copy goes
+      // stale when an address is corrected later (or a QB import left only a
+      // bare ship-to city). Falls back to stop/WO text only if no customer
+      // record resolves.
+      const liveAddr = (liveCust && liveCust.address) || s.address || wo.address || '';
+      const liveCity = liveCust && (liveCust.city || liveCust.state)
+        ? [liveCust.city, [liveCust.state, liveCust.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ')
+        : (s.cityst || wo.cityst || '');
+      const liveZone = (liveCust && liveCust.zone) || s.zone || '';
       const items = (wo.items||[]);
       const itemRows = items.map(li=>{
         const spec = [li.gauge?li.gauge+' Ga':'', li.size||li.productCat||''].filter(Boolean).join(' ');
@@ -9486,7 +9496,7 @@ function printTruck(truckId, filterDay){
         <td style="padding:8px;font-weight:900;font-size:16px;vertical-align:top;width:28px;border-bottom:2px solid #2D6A2D">${i+1}</td>
         <td colspan="3" style="padding:8px;border-bottom:2px solid #2D6A2D;vertical-align:top">
           <div style="font-size:15px;font-weight:900;margin-bottom:2px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">${s.customer} ${airMilesBadgeHTML(milesCustForStop(liveCust, s, wo),{print:true})}</div>
-          <div style="font-size:11px;color:#555;margin-bottom:2px">📍 ${[s.address,s.cityst].filter(Boolean).join(', ')||'No address'} ${s.zone?'· '+s.zone:''}</div>
+          <div style="font-size:11px;color:#555;margin-bottom:2px">📍 ${escHtml([liveAddr,liveCity].filter(Boolean).join(', '))||'No address'} ${liveZone?'· '+escHtml(liveZone):''}</div>
           <div style="font-size:11px;color:#666">WO #${s.woNum} · ${getWOWeight(s.woId).toLocaleString()} lbs ${s.notes?'· 📝 '+s.notes:''}</div>
         </td>
       </tr>
