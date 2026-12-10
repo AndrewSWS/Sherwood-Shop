@@ -253,10 +253,33 @@ select{cursor:pointer}
 .toast.show{opacity:1;transform:translateY(0)}
 
 /* ── RESPONSIVE ── */
-@media(max-width:768px){
-  .sidebar{width:0;overflow:hidden}
+/* Phone-only helpers — hidden on desktop/TV */
+.mobile-menu-btn,.mobile-nav-backdrop,.mobile-move{display:none}
+@media (max-width:768px), (orientation:landscape) and (max-height:500px){
+  /* Sidebar becomes a slide-in drawer opened by the ☰ button */
+  .sidebar{position:fixed;top:0;left:0;bottom:0;width:240px;z-index:950;transform:translateX(-100%);transition:transform .2s;overflow-y:auto}
+  body.nav-open .sidebar{transform:translateX(0)}
+  body.nav-open .mobile-nav-backdrop{display:block;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:940}
+  .mobile-menu-btn{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin-right:8px;font-size:22px;background:none;border:none;color:var(--text);cursor:pointer;flex-shrink:0}
+  .topbar{padding:6px 10px;height:auto;min-height:52px;flex-wrap:wrap;gap:6px}
+  .topbar-title{display:flex;align-items:center}
+  .topbar-actions{flex-wrap:wrap}
+  .content{padding:10px}
   .grid4{grid-template-columns:1fr 1fr}
+  .grid2,.grid3{grid-template-columns:1fr}
   .li-grid{grid-template-columns:repeat(2,1fr)}
+  /* Week schedule: one day per row instead of 5 squeezed columns.
+     !important needed because the grid's columns are set inline. */
+  .week-grid{grid-template-columns:1fr !important}
+  .day-col-holiday{text-align:left}
+  .day-col-holiday br{display:none}
+  /* Unscheduled cards go full width */
+  #unscheduled-drop-zone [draggable]{min-width:0 !important;flex:1 1 100%}
+  /* 16px stops iOS from zooming the page when a date box / dropdown is tapped */
+  #unscheduled-drop-zone input[type=date],#unscheduled-drop-zone select,.mini-wo select{font-size:16px !important;padding:6px !important}
+  .mini-wo select{max-width:130px !important}
+  .mobile-move{display:flex;align-items:center;gap:6px;margin-top:6px}
+  .mobile-move input{flex:1;font-size:16px;padding:5px 6px;border:1px solid var(--border);border-radius:4px;background:#fff}
 }
 
 /* ── BOARD VIEW ─────────────────────────────────── */
@@ -497,6 +520,7 @@ select{cursor:pointer}
 <div class="shell">
 
 <!-- SIDEBAR -->
+<div class="mobile-nav-backdrop" onclick="toggleMobileNav(false)"></div>
 <div class="sidebar">
   <div class="sidebar-logo">
     <h1>Sherwood Steel</h1>
@@ -589,7 +613,7 @@ select{cursor:pointer}
 <!-- MAIN -->
 <div class="main">
   <div class="topbar">
-    <div class="topbar-title" id="page-title">Master Dashboard</div>
+    <div class="topbar-title"><button class="mobile-menu-btn" onclick="toggleMobileNav()" title="Menu">☰</button><span id="page-title">Master Dashboard</span></div>
     <div class="topbar-actions" id="topbar-actions"></div>
   </div>
 
@@ -2054,6 +2078,7 @@ function nav(view,el){
   // to write into the edit form fields (#e-cust etc.) instead of the
   // create form fields (#f-cust etc.) on the next QB import / new WO).
   window._editingWOId = null;
+  document.body.classList.remove('nav-open');
   state.activeView=view;
   document.querySelectorAll('.nav-item').forEach(x=>x.classList.remove('active'));
   if(el)el.classList.add('active');
@@ -9002,6 +9027,7 @@ function renderDashboard(c){
                 </button>
               </div>
             </div>
+            ${wo.isStock?'':`<div class="mobile-move" onclick="event.stopPropagation()"><span style="font-size:11px;font-weight:700;color:var(--text3);white-space:nowrap">Move to</span><input type="date" value="${wo.delivery||''}" onchange="if(this.value&&this.value!=='${wo.delivery||''}')setDeliveryFromCard(${wo.id},this.value)"></div>`}
           </div>`;
         };
         const nt = dayWOs.filter(w=>!getWOTruckId(w.id) && !w.isStock);
@@ -9390,6 +9416,11 @@ function openWOFromDash(woId){
       }
     }
   }, 80);
+}
+
+// Phone drawer for the sidebar (see mobile CSS). No effect on desktop.
+function toggleMobileNav(open){
+  document.body.classList.toggle('nav-open', open===undefined ? !document.body.classList.contains('nav-open') : !!open);
 }
 
 function setDeliveryFromCard(woId, dateVal){
