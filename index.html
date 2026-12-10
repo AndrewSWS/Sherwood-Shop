@@ -7472,6 +7472,94 @@ let activeTruckDay = null; // selected delivery day ISO string
 let truckPlannerView = 'cards'; // 'cards' or 'map' — which layout shows the day's stops
 const TRUCK_MAP_COLORS = ['#185FA5','#E24B4A','#3D9D6C','#9C6EBB','#BA7517','#4AA8D8','#E85D75','#78909C'];
 
+// Month shown on the Truck Planner summary card. 0 = current month.
+let truckStatsMonthOffset = 0;
+
+// ── Historical weights for the summary card ──
+// The 90-second poll only loads line items for WOs delivered within the last
+// 7 days (egress), so older WOs have no items and weigh 0 in state.wos. For
+// the summary card only, weights for those WOs are fetched on demand — just
+// the 7 columns the weight math needs — and cached here for the page session.
+// Nothing is merged into state.wos, and nothing is added to the poll.
+const _histWeights = {};          // woId -> lbs
+let _histLoading = false;
+let _histError = false;
+let _ytdRequested = {};           // year -> true once "Load YTD" clicked
+function _statsWOWeight(w){
+  if(w.items && w.items.length) return getWOWeight(w.id);
+  return _histWeights[w.id];      // undefined = not loaded yet
+}
+async function _loadHistWeights(ids){
+  if(_histLoading || !ids.length) return;
+  _histLoading = true; _histError = false;
+  try{
+    const CHUNK = 200, chunks = [];
+    for(let i=0;i<ids.length;i+=CHUNK) chunks.push(ids.slice(i,i+CHUNK));
+    const results = await Promise.all(chunks.map(c =>
+      _sbGetAll('line_items', `select=wo_id,weight,product_cat,type,gauge,size,qty&wo_id=in.(${c.join(',')})&order=id.asc`)
+    ));
+    if(results.some(r => r === null)){ _histError = true; return; }
+    const sums = {};
+    ids.forEach(id => { sums[id] = 0; });   // WOs with no items weigh 0 (and aren't refetched)
+    results.flat().forEach(li => {
+      const w = parseFloat(li.weight) || 0;
+      const cat = (typeof LEGACY_CAT_KEYS!=='undefined' && LEGACY_CAT_KEYS[li.product_cat]) || li.product_cat;
+      sums[li.wo_id] = (sums[li.wo_id]||0) + (w || getProductWeight(cat||li.type, li.gauge, li.size, li.qty) || 0);
+    });
+    Object.assign(_histWeights, sums);
+  } catch(e){
+    console.warn('hist weights load failed', e);
+    _histError = true;
+  } finally {
+    _histLoading = false;
+    if(state.activeView==='truck') renderTruck(document.getElementById('content'));
+  }
+}
+function loadTruckYTD(year){
+  _ytdRequested[year] = true;
+  if(state.activeView==='truck') renderTruck(document.getElementById('content'));
+}
+function shiftTruckStatsMonth(dir){
+  truckStatsMonthOffset = dir===0 ? 0 : Math.min(0, truckStatsMonthOffset+dir);
+  if(state.activeView==='truck') renderTruck(document.getElementById('content'));
+}
+// Delivery stats for dates in [fromISO, toExclISO), never counting today or
+// later. Rules (unchanged from the original monthly card):
+//  - counted by SCHEDULED delivery date, not the delivered checkbox (not
+//    reliably ticked); customer pickups by their completed pickup date
+//  - stock WOs excluded; lbs/WO count include pickups
+//  - same customer + address on the same day = one delivery stop
+//  - weight from getWOWeight (stored weight, else the app's estimate)
+function _truckStatsRange(fromISO, toExclISO){
+  const today = localISO(new Date());
+  const upTo = toExclISO < today ? toExclISO : today;
+  const dateOf = w => w.isPickup ? (w.pickupDate || '') : (w.delivery || '');
+  const wos = state.wos.filter(w=>{
+    if(w.isStock) return false;
+    const d = dateOf(w);
+    return d && d >= fromISO && d < upTo;
+  });
+  const stopKeys = new Set();
+  const missingIds = [];
+  let truckW = 0, pickupW = 0, pickups = 0, firstDate = '';
+  wos.forEach(w=>{
+    let wt = _statsWOWeight(w);
+    if(wt === undefined){ missingIds.push(w.id); wt = 0; }
+    const d = dateOf(w);
+    if(!firstDate || d < firstDate) firstDate = d;
+    if(w.isPickup){ pickups++; pickupW += wt; return; }
+    truckW += wt;
+    stopKeys.add(w.delivery+'|'+String(w.customer||'').trim().toLowerCase()+'|'+String(w.address||'').trim().toLowerCase());
+  });
+  const stops = stopKeys.size;
+  return {
+    weight: Math.round(truckW+pickupW), count: wos.length, stops, pickups,
+    avgDelivery: stops ? Math.round(truckW/stops) : 0,
+    avgPickup: pickups ? Math.round(pickupW/pickups) : 0,
+    firstDate, missingIds
+  };
+}
+
 function renderTruck(c){
   if(!c)c=document.getElementById('content');
   const days=getWeekDays();
@@ -7500,57 +7588,43 @@ function renderTruck(c){
   const selWOs=state.wos.filter(w=>w.delivery===activeTruckDay && !w.isStock);
   const _dayTrucks=state.trucks.map(t=>({t,stops:t.stops.filter(s=>s.delivery===activeTruckDay)})).map(o=>({...o,w:o.stops.reduce((s,st)=>s+getWOWeight(st.woId),0)}));
 
-  // Monthly stats
+  // Monthly stats — month picked with the ‹ › arrows on the card
+  // (truckStatsMonthOffset: 0 = this month, -1 = last month, ...). Same
+  // counting rules as before; see _truckStatsRange.
   const nowStats = new Date();
-  const thisYear = nowStats.getFullYear();
-  const thisMonth = nowStats.getMonth();
-  // All monthly stats are based on SCHEDULED delivery date, not the delivered
-  // checkbox or line-item completion (neither is reliably ticked yet). A WO
-  // counts if its delivery date falls in this month and has already passed —
-  // if it had been moved, its delivery date would have changed with it.
-  // WO count, lbs and avg INCLUDE customer pickups (total monthly output);
-  // stock WOs are excluded (nothing leaves the building). Counts through
-  // yesterday only, matching the monthly SQL report — today's stops may not
-  // have gone out yet.
-  const _monthPrefix = `${thisYear}-${String(thisMonth+1).padStart(2,'0')}-`;
-  const _todayLocal  = localISO(nowStats);
-  // Which date a WO counts on: deliveries use the scheduled delivery date.
-  // Customer pickups use ONLY the pickup date, which is set when the pickup is
-  // completed (confirmed on the board or dated in the edit form). Pickups stay
-  // on the board until completed, so that date is reliable, and a pickup that
-  // hasn't happened yet isn't counted.
-  const _woMonthDate = w => w.isPickup ? (w.pickupDate || '') : (w.delivery || '');
-  const yearDelivered = state.wos.filter(w=>{
-    if(w.isStock) return false;
-    const d = _woMonthDate(w);
-    return d && d.startsWith(_monthPrefix) && d < _todayLocal;
-  });
-  const yearWeight = yearDelivered.reduce((s,w)=>s+getWOWeight(w.id),0);
-  const yearCount  = yearDelivered.length;
-  const monthLabel = nowStats.toLocaleDateString('en-US',{month:'long'});
-  // Delivery stops: same WO set minus customer pickups (no truck trip), and
-  // multiple WOs to the same customer + address on the same day count as ONE stop.
-  const _stopKeys = new Set();
-  yearDelivered.forEach(w=>{
-    if(w.isPickup) return;
-    _stopKeys.add(w.delivery+'|'+String(w.customer||'').trim().toLowerCase()+'|'+String(w.address||'').trim().toLowerCase());
-  });
-  const monthStops = _stopKeys.size;
-  // Customer pickups in the same WO set (same scheduled-date rules).
-  const monthPickups = yearDelivered.filter(w=>w.isPickup).length;
-  // Separate averages: truck lbs per delivery STOP (a stop with 2 WOs is one
-  // delivery), and pickup lbs per completed pickup.
-  const truckWeight  = yearDelivered.filter(w=>!w.isPickup).reduce((s,w)=>s+getWOWeight(w.id),0);
-  const pickupWeight = yearDelivered.filter(w=>w.isPickup).reduce((s,w)=>s+getWOWeight(w.id),0);
-  const avgPerDelivery = monthStops   ? Math.round(truckWeight/monthStops)   : 0;
-  const avgPerPickup   = monthPickups ? Math.round(pickupWeight/monthPickups) : 0;
+  const _selMonth = new Date(nowStats.getFullYear(), nowStats.getMonth()+truckStatsMonthOffset, 1);
+  const _selNext  = new Date(_selMonth.getFullYear(), _selMonth.getMonth()+1, 1);
+  const _ms = _truckStatsRange(localISO(_selMonth), localISO(_selNext));
+  const yearWeight = _ms.weight, yearCount = _ms.count, monthStops = _ms.stops,
+        monthPickups = _ms.pickups, avgPerDelivery = _ms.avgDelivery, avgPerPickup = _ms.avgPickup;
+  const monthLabel = _selMonth.toLocaleDateString('en-US', truckStatsMonthOffset===0 ? {month:'long'} : {month:'long',year:'numeric'});
+  // Year-to-date for the selected month's year (Jan 1 through yesterday, or
+  // the whole year for a past year).
+  const _ytdYear = _selMonth.getFullYear();
+  const _ys = _truckStatsRange(`${_ytdYear}-01-01`, `${_ytdYear+1}-01-01`);
+  // Selected month loads its missing weights automatically; YTD only after
+  // "Load YTD" is clicked (bigger download).
+  const _monthPending = _ms.missingIds.length > 0;
+  const _ytdPending   = _ys.missingIds.length > 0;
+  if(!_histLoading && !_histError){
+    if(_monthPending) setTimeout(()=>_loadHistWeights(_ms.missingIds), 0);
+    else if(_ytdPending && _ytdRequested[_ytdYear]) setTimeout(()=>_loadHistWeights(_ys.missingIds), 0);
+  }
+  const _statsNote = _histError
+    ? `<span style="color:#ffb4a8;font-weight:700">⚠ Couldn't load older weights — <a href="#" onclick="event.preventDefault();_histError=false;renderTruck()" style="color:#fff">retry</a></span>`
+    : (_monthPending ? '<span style="opacity:.8">⏳ Loading weights for older orders…</span>' : '');
 
   c.innerHTML=`
   <div class="card mb12" style="background:linear-gradient(135deg,#0d1f3c,#1a3a6b);border:none;color:#fff;padding:14px 20px">
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
       <div>
-        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7;margin-bottom:4px">${monthLabel} Deliveries</div>
-        <div style="font-size:28px;font-weight:900;letter-spacing:-.5px">${yearWeight.toLocaleString()} <span style="font-size:14px;font-weight:400;opacity:.8">lbs delivered</span></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+          <button onclick="shiftTruckStatsMonth(-1)" title="Previous month" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:4px;padding:1px 9px;font-size:14px;font-weight:700;cursor:pointer;line-height:1.4">‹</button>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7">${monthLabel} Deliveries</div>
+          ${truckStatsMonthOffset<0?`<button onclick="shiftTruckStatsMonth(1)" title="Next month" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:4px;padding:1px 9px;font-size:14px;font-weight:700;cursor:pointer;line-height:1.4">›</button><button onclick="shiftTruckStatsMonth(0)" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:4px;padding:2px 8px;font-size:10px;font-weight:700;cursor:pointer;text-transform:uppercase;letter-spacing:.05em">This Month</button>`:''}
+        </div>
+        <div style="font-size:28px;font-weight:900;letter-spacing:-.5px;${_monthPending?'opacity:.45':''}">${yearWeight.toLocaleString()} <span style="font-size:14px;font-weight:400;opacity:.8">lbs delivered</span></div>
+        ${_statsNote?`<div style="font-size:11px;margin-top:2px">${_statsNote}</div>`:''}
       </div>
       <div style="text-align:right">
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7;margin-bottom:4px">Delivery Stops</div>
@@ -7562,7 +7636,7 @@ function renderTruck(c){
       </div>
       <div style="text-align:right">
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7;margin-bottom:4px">Work Orders</div>
-        <div style="font-size:28px;font-weight:900">${yearCount} <span style="font-size:14px;font-weight:400;opacity:.8">this month</span></div>
+        <div style="font-size:28px;font-weight:900">${yearCount} <span style="font-size:14px;font-weight:400;opacity:.8">${truckStatsMonthOffset===0?'this month':'that month'}</span></div>
       </div>
       <div style="text-align:right">
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7;margin-bottom:4px">Avg per Delivery</div>
@@ -7572,6 +7646,18 @@ function renderTruck(c){
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7;margin-bottom:4px">Avg per Pickup</div>
         <div style="font-size:28px;font-weight:900">${avgPerPickup.toLocaleString()} <span style="font-size:14px;font-weight:400;opacity:.8">lbs</span></div>
       </div>
+    </div>
+    <div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.2);font-size:13px;display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline">
+      <span style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.7">${_ytdYear} ${_ytdYear===nowStats.getFullYear()?'Year to Date':'Full Year'}</span>
+      ${_ytdPending
+        ? (_ytdRequested[_ytdYear]
+            ? '<span style="opacity:.8">⏳ Loading year-to-date weights…</span>'
+            : `<button onclick="loadTruckYTD(${_ytdYear})" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.35);color:#fff;border-radius:4px;padding:3px 10px;font-size:12px;font-weight:700;cursor:pointer">Load YTD lbs</button>`)
+        : `<span><b style="font-size:16px">${_ys.weight.toLocaleString()}</b> lbs</span>`}
+      <span><b>${_ys.stops}</b> stops</span>
+      <span><b>${_ys.pickups}</b> pickups</span>
+      <span><b>${_ys.count}</b> WOs</span>
+      <span style="opacity:.6;font-size:11px">${_ys.firstDate?'records from '+fmtDate(_ys.firstDate):''}</span>
     </div>
   </div>
   <div class="flex-between mb12" style="flex-wrap:wrap;gap:8px">
