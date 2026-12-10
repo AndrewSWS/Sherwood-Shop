@@ -203,7 +203,8 @@ select{cursor:pointer}
 .mini-wo.s-inprocess{border-left-color:var(--amber);background:var(--amber-l)}
 .mini-wo.s-pending{border-left-color:#c0c5d8;background:var(--gray-l)}
 .mini-wo-num{font-size:10px;font-weight:500;color:var(--text3);margin-bottom:1px}
-.mini-wo-cust{font-size:14px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Name sits on its own line above the truck dropdown and wraps instead of truncating */
+.mini-wo-cust{font-size:14px;font-weight:800;color:var(--text);line-height:1.2;overflow-wrap:break-word}
 
 /* ── MY VIEW ── */
 .my-task{background:var(--surface);border:1px solid var(--border);border-radius:var(--rad2);padding:14px 16px;margin-bottom:10px}
@@ -9000,9 +9001,9 @@ function renderDashboard(c){
             ondragstart="calDragStart(event,${wo.id})"
             ondragend="calDragEnd(event)"
             onclick="event.stopPropagation()">
+            <div class="mini-wo-cust" style="cursor:pointer;margin-bottom:3px;${woStatus(wo)==='Complete'?'text-decoration:line-through;opacity:0.6;':''}" onclick="event.stopPropagation();openDashWOPopout(${wo.id})">${wo.customer} <span style="font-size:9px;color:var(--text3)">▸</span></div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
               <div style="flex:1;min-width:0;cursor:pointer" onclick="event.stopPropagation();openDashWOPopout(${wo.id})">
-                <div class="mini-wo-cust" style="${woStatus(wo)==='Complete'?'text-decoration:line-through;opacity:0.6;':''}">${wo.customer} <span style="font-size:9px;color:var(--text3)">▸</span></div>
                 <div class="mini-wo-num" style="color:var(--text3)">WO #${wo.woNum}</div>
                 <div style="font-size:9px;color:var(--text3);margin-top:1px">${chipWt?chipWt.toLocaleString()+' lbs':''}${chipWt&&chipGrp?' · ':''}${chipGrp?chipGrp.name:''}</div>
                 ${wait.count?`<div style="font-size:10px;font-weight:800;color:#c0392b;margin-top:2px">⏳ Waiting on material${wait.label?': '+escHtml(wait.label):''}${wait.count>1?' ('+wait.count+')':''}</div>`:''}
