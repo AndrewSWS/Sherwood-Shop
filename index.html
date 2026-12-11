@@ -1282,7 +1282,8 @@ async function sbLoadState() {
           woId: null, woNum: null, customer: s.customer,
           address: s.address, cityst: s.cityst, zone: s.zone,
           delivery: s.delivery||'', notes: s.notes||'', delivered: s.delivered||false,
-          type: 'pickup', vendorId: s.vendor_id||null, pickupNote: s.pickup_note||''
+          type: 'pickup', vendorId: s.vendor_id||null, pickupNote: s.pickup_note||'',
+          stopKind: s.stop_kind||'pickup'
         });
         return;
       }
@@ -1292,7 +1293,8 @@ async function sbLoadState() {
         woId: s.wo_id, woNum: s.wo_num, customer: s.customer,
         address: s.address, cityst: s.cityst, zone: s.zone,
         delivery: s.delivery||'', notes: s.notes||'', delivered: s.delivered||false,
-        type: s.type||'delivery', vendorId: s.vendor_id||null, pickupNote: s.pickup_note||''
+        type: s.type||'delivery', vendorId: s.vendor_id||null, pickupNote: s.pickup_note||'',
+        stopKind: s.stop_kind||'pickup'
       });
     });
 
@@ -4448,7 +4450,7 @@ function renderBoardView(){
       const vendor=(state.vendors||[]).find(v=>v.id===s.vendorId);
       const vName=vendor?vendor.name:(s.customer||'Vendor Pickup');
       return '<div style="background:#2a1f00;border:1px solid #e8a000;border-left:3px solid #e8a000;border-radius:4px;padding:5px 8px;margin:3px 0"'
-        +'><div style="font-size:10px;font-weight:800;color:#e8a000;text-transform:uppercase;letter-spacing:.08em">🛻 VENDOR PICKUP</div>'
+        +'><div style="font-size:10px;font-weight:800;color:#e8a000;text-transform:uppercase;letter-spacing:.08em">'+stopKindLabel(s)+'</div>'
         +'<div style="font-size:13px;font-weight:700;color:#fff;margin-top:1px">'+vName+'</div>'
         +(s.pickupNote?'<div style="font-size:10px;color:#e8a000;font-style:italic">'+s.pickupNote+'</div>':'')
         +'</div>';
@@ -4526,7 +4528,7 @@ function renderBoardView(){
             const vendor=(state.vendors||[]).find(v=>v.id===s.vendorId);
             const vName=vendor?vendor.name:(s.customer||'Vendor Pickup');
             return '<div style="background:#2a1f00;border:1px solid #e8a000;border-left:3px solid #e8a000;border-radius:4px;padding:5px 8px;margin-bottom:3px">'
-              +'<div style="font-size:10px;font-weight:800;color:#e8a000;text-transform:uppercase;letter-spacing:.08em">🛻 VENDOR PICKUP</div>'
+              +'<div style="font-size:10px;font-weight:800;color:#e8a000;text-transform:uppercase;letter-spacing:.08em">'+stopKindLabel(s)+'</div>'
               +'<div style="font-size:13px;font-weight:700;color:#fff;margin-top:1px">'+vName+'</div>'
               +(s.pickupNote?'<div style="font-size:10px;color:#b37300;font-style:italic">'+s.pickupNote+'</div>':'')
               +'</div>';
@@ -7893,7 +7895,7 @@ function renderTruckMap(dayISO){
         const pc = jitterCoords(raw);
         const pDone = s.delivered||false;
         const pm = L.marker(pc, { icon: numberedIcon(i+1, color, pDone, true) }).addTo(map);
-        pm.bindPopup(`<strong>${t.name} — Stop ${i+1}${pDone?' · ✓ Picked Up':''}</strong><br>🛻 Vendor Pickup — ${escHtml(vName)}`+(s.pickupNote?`<br><em>${escHtml(s.pickupNote)}</em>`:''));
+        pm.bindPopup(`<strong>${t.name} — Stop ${i+1}${pDone?' · ✓ Picked Up':''}</strong><br>${stopKindLabel(s,false)} — ${escHtml(vName)}`+(s.pickupNote?`<br><em>${escHtml(s.pickupNote)}</em>`:''));
         if(line.length===0) pm.bindTooltip(t.name,{permanent:true,direction:'top',offset:[0,-14],className:'truck-map-label'});
         line.push(pc);
         bounds.push(pc);
@@ -7993,7 +7995,7 @@ function renderTruckCard(t, filterDay){
           ${pickupDone?'✓':i+1}
         </div>
         <div style="flex:1;min-width:0">
-          <div style="font-size:10px;font-weight:700;color:#b37300;text-transform:uppercase;letter-spacing:.05em">🛻 Vendor Pickup</div>
+          <div style="font-size:10px;font-weight:700;color:#b37300;text-transform:uppercase;letter-spacing:.05em">${stopKindLabel(s,false)}</div>
           <div style="font-weight:600;font-size:13px;${pickupDone?'text-decoration:line-through;color:var(--text2);':''}">${vName}</div>
           ${s.pickupNote?`<div style="font-size:11px;color:var(--text2);font-style:italic">${s.pickupNote}</div>`:''}
         </div>
@@ -9129,7 +9131,7 @@ function renderDashboard(c){
           return `<div style="background:#fff8e6;border:2px solid #e8a000;border-left:4px solid #e8a000;border-radius:var(--rad);padding:6px 8px;margin-top:4px" onclick="event.stopPropagation()">
             <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:6px">
               <div style="min-width:0;flex:1">
-                <div style="font-size:9px;font-weight:800;color:#b37300;text-transform:uppercase;letter-spacing:.08em;margin-bottom:2px">🛻 VENDOR PICKUP</div>
+                <div style="font-size:9px;font-weight:800;color:#b37300;text-transform:uppercase;letter-spacing:.08em;margin-bottom:2px">${stopKindLabel(s)}</div>
                 <div style="font-weight:700;color:#7a4f00;font-size:12px">${vName}</div>
                 ${s.pickupNote?`<div style="color:#b37300;font-size:11px;font-style:italic">${s.pickupNote}</div>`:''}
               </div>
@@ -9179,7 +9181,7 @@ function renderDashboard(c){
           return `<div style="background:#fff8e6;border:2px solid #e8a000;border-left:4px solid #e8a000;border-radius:var(--rad);padding:6px 8px;margin-top:4px" onclick="event.stopPropagation()">
             <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:6px">
               <div style="min-width:0;flex:1">
-                <div style="font-size:9px;font-weight:800;color:#b37300;text-transform:uppercase;letter-spacing:.08em;margin-bottom:2px">🛻 VENDOR PICKUP</div>
+                <div style="font-size:9px;font-weight:800;color:#b37300;text-transform:uppercase;letter-spacing:.08em;margin-bottom:2px">${stopKindLabel(s)}</div>
                 <div style="font-weight:700;color:#7a4f00;font-size:12px">${vName}</div>
                 ${s.pickupNote?`<div style="color:#b37300;font-size:11px;font-style:italic">${s.pickupNote}</div>`:''}
               </div>
@@ -9613,7 +9615,7 @@ function printTruck(truckId, filterDay){
             <div style="font-weight:900;font-size:16px;min-width:20px">${i+1}</div>
             <div style="flex:1">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px">
-                <span style="border:2px solid #B37300;color:#7A4E00;background:#fff;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:900;letter-spacing:.06em">🛻 VENDOR PICKUP — LOAD ONTO TRUCK</span>
+                <span style="border:2px solid #B37300;color:#7A4E00;background:#fff;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:900;letter-spacing:.06em">${isServiceStop(s)?'🔧 TRUCK SERVICE':'🛻 VENDOR PICKUP — LOAD ONTO TRUCK'}</span>
                 <span style="font-size:15px;font-weight:900">${escHtml(vName)}</span>
                 ${airMilesBadgeHTML(vendor,{print:true})}
               </div>
@@ -11040,7 +11042,7 @@ function renderVendorPickupSection(){
     const dateStr = s.delivery ? fmtDate(s.delivery) : 'No date set';
     const truckLabel = truck ? ' · '+truck.name.split(' ').slice(0,2).join(' ') : ' · <span style="color:#c0392b;font-style:italic">No truck assigned</span>';
     return '<div style="background:#fff;border:1px solid #e8a000;border-left:4px solid '+(truck?'#e8a000':'#c0392b')+';border-radius:var(--rad);padding:10px 14px;min-width:200px;max-width:280px">'
-      +'<div style="font-size:10px;font-weight:700;color:#b37300;text-transform:uppercase;margin-bottom:4px">🛻 Vendor Pickup'+(truck?'':' <span style="color:#c0392b">— UNSCHEDULED</span>')+'</div>'
+      +'<div style="font-size:10px;font-weight:700;color:#b37300;text-transform:uppercase;margin-bottom:4px">'+stopKindLabel(s,false)+(truck?'':' <span style="color:#c0392b">— UNSCHEDULED</span>')+'</div>'
       +'<div style="font-weight:700;font-size:13px;color:var(--text)">'+vName+'</div>'
       +(vAddr?'<div style="font-size:11px;color:var(--text2);margin-bottom:4px">📍 '+vAddr+'</div>':'')
       +(s.pickupNote?'<div style="font-size:12px;color:var(--text2);margin:4px 0;font-style:italic">'+s.pickupNote+'</div>':'')
@@ -11065,6 +11067,16 @@ function renderVendorPickupSection(){
     +'</div>';
 }
 
+// Vendor-pickup stops come in two kinds (truck_stops.stop_kind):
+//   'pickup'  — vendor pickup (default; all older stops)
+//   'service' — truck service: inspection, maintenance, tires, etc.
+// Same machinery (truck, date, route order, map, mark done) — only the label differs.
+function isServiceStop(s){ return !!s && s.stopKind==='service'; }
+function stopKindLabel(s, upper){
+  const t = isServiceStop(s) ? '🔧 Truck Service' : '🛻 Vendor Pickup';
+  return upper===false ? t : t.toUpperCase();
+}
+
 async function showAddPickupModal(editStop){
   const existing = document.getElementById('vendor-pickup-modal');
   if(existing) existing.remove();
@@ -11083,9 +11095,14 @@ async function showAddPickupModal(editStop){
   modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center';
   modal.innerHTML = `
     <div style="background:var(--surface);border:1px solid #e8a000;border-radius:12px;padding:28px 32px;width:380px;max-width:92vw;box-shadow:0 8px 40px rgba(0,0,0,.35)">
-      <div style="font-size:16px;font-weight:700;color:#b37300;margin-bottom:18px">🛻 ${editStop?'Edit':'Add'} Vendor Pickup</div>
+      <div id="vp-title" style="font-size:16px;font-weight:700;color:#b37300;margin-bottom:12px">${editStop?'Edit':'Add'} ${stopKindLabel(editStop,false)}</div>
 
-      <label style="font-size:12px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">Vendor</label>
+      <div style="display:flex;gap:6px;margin-bottom:14px">
+        <label style="flex:1;display:flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid var(--border);border-radius:var(--rad);cursor:pointer;font-size:13px;font-weight:600"><input type="radio" name="vp-kind" value="pickup"${isServiceStop(editStop)?'':' checked'}> 🛻 Vendor pickup</label>
+        <label style="flex:1;display:flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid var(--border);border-radius:var(--rad);cursor:pointer;font-size:13px;font-weight:600"><input type="radio" name="vp-kind" value="service"${isServiceStop(editStop)?' checked':''}> 🔧 Truck service</label>
+      </div>
+
+      <label id="vp-vendor-label" style="font-size:12px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">Vendor</label>
       <select id="vp-vendor" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:var(--rad);background:var(--page);color:var(--text);font-size:13px;margin-bottom:14px">
         <option value="">— Select vendor —</option>
         ${vendorOpts}
@@ -11110,7 +11127,7 @@ async function showAddPickupModal(editStop){
         <input id="vp-new-vendor-name" type="text" placeholder="Vendor name" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:var(--rad);background:var(--page);color:var(--text);font-size:13px;box-sizing:border-box">
       </div>
 
-      <label style="font-size:12px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">What to Pick Up</label>
+      <label id="vp-note-label" style="font-size:12px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">What to Pick Up</label>
       <input id="vp-note" type="text" placeholder="e.g. Coil order, 2x4 lumber for WO #46635" value="${editStop?escHtml(editStop.pickupNote||''):''}"
         style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:var(--rad);background:var(--page);color:var(--text);font-size:13px;box-sizing:border-box;margin-bottom:14px">
 
@@ -11133,7 +11150,7 @@ async function showAddPickupModal(editStop){
         <button class="btn" style="flex:1" onclick="document.getElementById('vendor-pickup-modal').remove()">Cancel</button>
         ${editStop?`<button class="btn" style="flex:1;color:var(--red);border-color:var(--red)" onclick="document.getElementById('vendor-pickup-modal').remove();deleteVendorPickup('${editStop.id}')">✕ Delete</button>`:''}
         <button class="btn btn-primary" style="flex:1;background:#e8a000;border-color:#e8a000" onclick="saveVendorPickup(${editStop?`'${editStop.id}'`:'null'})">
-          ${editStop?'Save Changes':'Add Pickup'}
+          <span id="vp-save-text">${editStop?'Save Changes':'Add Pickup'}</span>
         </button>
       </div>
     </div>`;
@@ -11155,6 +11172,18 @@ async function showAddPickupModal(editStop){
     fillVendorAddr(this.value);
   });
   if(editStop && editStop.vendorId) fillVendorAddr(editStop.vendorId);
+
+  // Relabel the form for the chosen kind
+  const applyKind = () => {
+    const svc = modal.querySelector('input[name="vp-kind"]:checked')?.value === 'service';
+    modal.querySelector('#vp-title').textContent = (editStop?'Edit ':'Add ') + (svc?'🔧 Truck Service':'🛻 Vendor Pickup');
+    modal.querySelector('#vp-vendor-label').textContent = svc ? 'Service location (shop / inspection station)' : 'Vendor';
+    modal.querySelector('#vp-note-label').textContent = svc ? 'Service / Notes' : 'What to Pick Up';
+    modal.querySelector('#vp-note').placeholder = svc ? 'e.g. Annual DOT inspection, oil change' : 'e.g. Coil order, 2x4 lumber for WO #46635';
+    if(!editStop) modal.querySelector('#vp-save-text').textContent = svc ? 'Add Service Stop' : 'Add Pickup';
+  };
+  modal.querySelectorAll('input[name="vp-kind"]').forEach(r => r.addEventListener('change', applyKind));
+  applyKind();
 
   document.body.appendChild(modal);
   setTimeout(()=>modal.querySelector('#vp-vendor')?.focus(), 50);
@@ -11224,8 +11253,10 @@ async function saveVendorPickup(editId){
 
   const vendor = (state.vendors||[]).find(v=>v.id===vendorId);
 
+  const stopKind = document.querySelector('#vendor-pickup-modal input[name="vp-kind"]:checked')?.value === 'service' ? 'service' : 'pickup';
   const payload = {
     type: 'pickup',
+    stop_kind: stopKind,
     vendor_id: vendorId,
     pickup_note: note,
     delivery: date || null,
@@ -11262,7 +11293,7 @@ async function saveVendorPickup(editId){
       return;
     }
     document.getElementById('vendor-pickup-modal')?.remove();
-    toast('✓ Vendor pickup '+(editId?'updated':'added'));
+    toast('✓ '+(stopKind==='service'?'Truck service stop':'Vendor pickup')+' '+(editId?'updated':'added'));
     const ok = await sbLoadState();
     if(ok) renderDashboard(document.getElementById('content'));
   }catch(e){ 
