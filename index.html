@@ -13568,6 +13568,28 @@ function _qbSameStreet(a, b){
   return ka.num === kb.num && (!ka.word || !kb.word || ka.word === kb.word);
 }
 
+// All of this customer's own records (the plain account plus any
+// "Name — City" locations) that sit in the QB ship-to city. Goes by the
+// record's city, not its name, so "— Philadelphia PA" is found even when the
+// QB report sends no state. Exact city wins over a partial one; records with a
+// different known state are excluded (Newark DE vs Newark NJ).
+function _qbLocationsInCity(custName, city, st){
+  const base = String(custName||'').trim().toLowerCase();
+  const q    = String(city||'').trim().toLowerCase();
+  const qSt  = String(st||'').trim().toLowerCase();
+  if(!base || !q) return [];
+  const own = getCustomers().filter(c=>{
+    const n = c.name.trim().toLowerCase();
+    if(n !== base && !n.startsWith(base+' — ')) return false;
+    const cSt = (c.state||'').trim().toLowerCase();
+    return !(qSt && cSt && qSt !== cSt);
+  });
+  const cityOf = c => (c.city||'').trim().toLowerCase();
+  const exact = own.filter(c=>cityOf(c) === q);
+  if(exact.length) return exact;
+  return own.filter(c=>{ const cc = cityOf(c); return cc && (q.includes(cc) || cc.includes(q)); });
+}
+
 function pickQBLocation(btn, idx){
   const picker = btn.parentElement;
   const locs = picker._locations;
@@ -13658,13 +13680,30 @@ function importQBInvoice(invNum){
       // Set when a location picker is shown — the user is choosing, so don't
       // fall through to "brand new customer" creation below.
       let _qbPickerShown = false;
+      const _showCityPicker = locs => {
+        _qbPickerShown = true;
+        custInp.value = inv.customer;
+        const locPicker = document.createElement('div');
+        locPicker.style.cssText='background:var(--amber-l);border:1px solid var(--amber);border-radius:var(--rad);padding:10px 12px;margin-top:8px;font-size:13px';
+        locPicker.innerHTML='<div style="font-weight:600;margin-bottom:4px">⚠ '+locs.length+' locations for <em>'+inv.customer+'</em> in '+(inv.qbCity||'').trim()+'</div>'
+          +'<div style="font-size:11px;color:var(--text2);margin-bottom:8px">QB ship-to: <strong>'+((inv.qbAddr||'').trim()||'no street in QB report')+'</strong>. The street doesn\'t point to just one location on file — pick the right one, or add the new location in Customer Admin:</div>'
+          + locs.map((c,i)=>'<button class="btn btn-sm" style="margin:3px" onclick="pickQBLocation(this,'+i+')">'
+            +c.name+' <span style="font-size:10px;color:var(--text3)">· '+(c.address||'no address on file')+'</span></button>').join('');
+        locPicker._locations = locs;
+        custInp.parentElement.appendChild(locPicker);
+      };
       if(_exactMatch){
         const qbCity  = (inv.qbCity  ||'').trim();
         const qbState = (inv.qbState ||'').trim();
         const sysCity = (_exactMatch.city||'').trim().toLowerCase();
         const qbCityL = qbCity.toLowerCase();
+        // Look for a location this customer already has in the ship-to city
+        // before creating one — by city, then street, never by exact name.
+        const _locs = _qbLocationsInCity(inv.customer, qbCity, qbState);
+        const _byStreet = _locs.length > 1
+          ? _locs.filter(c=>_qbSameStreet(c.address, inv.qbAddr)===true) : [];
         // If system customer has no city but QB provides one, update the customer (don't create duplicate)
-        if(qbCity && !sysCity){
+        if(qbCity && !sysCity && !_locs.length){
           _exactMatch.city  = qbCity;
           _exactMatch.state = qbState || _exactMatch.state;
           saveState();
@@ -13672,7 +13711,11 @@ function importQBInvoice(invNum){
             .catch(e=>console.warn('city update error',e));
         }
         const cityMismatch = qbCity && sysCity && !(sysCity===qbCityL || qbCityL.includes(sysCity) || sysCity.includes(qbCityL));
-        if(cityMismatch){
+        if(_locs.length === 1 || _byStreet.length === 1){
+          cust = _byStreet.length === 1 ? _byStreet[0] : _locs[0];
+        } else if(_locs.length > 1){
+          _showCityPicker(_locs);
+        } else if(cityMismatch){
           // Exact name but different city — rename existing to include its city, create new for QB city
           // First check if a location-named version already exists
           const newName = inv.customer+' — '+qbCity+(qbState?' '+qbState:'');
@@ -13704,7 +13747,7 @@ function importQBInvoice(invNum){
         }
       }
 
-      if(!cust){
+      if(!cust && !_qbPickerShown){
         // Step 2: partial name match — find all customers that share the same root name
         // e.g. QB "Riley Sales, Inc." matches "Riley Sales, Inc. — Cherry Hill NJ" etc.
         const invWords = inv.customer.toLowerCase().split(' ').slice(0,2).join(' ');
@@ -13781,16 +13824,7 @@ function importQBInvoice(invNum){
               setTimeout(()=>custInp.parentElement.appendChild(info),50);
             } else if(cityMatch.length > 1){
               // Same city, street doesn't settle it — never guess, ask.
-              _qbPickerShown = true;
-              custInp.value = inv.customer;
-              const locPicker = document.createElement('div');
-              locPicker.style.cssText='background:var(--amber-l);border:1px solid var(--amber);border-radius:var(--rad);padding:10px 12px;margin-top:8px;font-size:13px';
-              locPicker.innerHTML='<div style="font-weight:600;margin-bottom:4px">⚠ '+cityMatch.length+' locations for <em>'+inv.customer+'</em> in '+qbCity+'</div>'
-                +'<div style="font-size:11px;color:var(--text2);margin-bottom:8px">QB ship-to: <strong>'+(qbAddr||'no street in QB report')+'</strong>. No location on file matches that street — pick the right one, or add the new location in Customer Admin:</div>'
-                + cityMatch.map((c,i)=>'<button class="btn btn-sm" style="margin:3px" onclick="pickQBLocation(this,'+i+')">'
-                  +c.name+' <span style="font-size:10px;color:var(--text3)">· '+(c.address||'no address on file')+'</span></button>').join('');
-              locPicker._locations = cityMatch;
-              custInp.parentElement.appendChild(locPicker);
+              _showCityPicker(cityMatch);
             } else {
               // City not in system — auto-create "Customer Name — City ST"
               const newName = inv.customer+' — '+qbCity+(qbState?' '+qbState:'');
