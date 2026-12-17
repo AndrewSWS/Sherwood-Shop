@@ -644,7 +644,7 @@ select{cursor:pointer}
 const OPERATORS = ['Joel','Dan','Ed','Evril','Nick W','Julio','Andrew','Nick C','Chris'];
 const STATION_DEFAULTS = {Joel:'IOWA',Dan:'SHEAR',Ed:'SLIP / DRIVE',Evril:'PLENUMS'};
 const STATIONS = ['IOWA','SHEAR','IOWA → SHEAR','IOWA → SHEAR → BREAK','SLIP','DRIVE','BREAK','SHEAR → BREAK','PLENUMS','PICK / PULL','STANDING S','RETURN AIR FRAMES','ROLLERS','OTHER'];
-const TYPES = ['Stainless','Galvanized','Galvaneel','Aluminum'];
+const TYPES = ['Stainless','Galvanized','Galvaneel','Aluminum','Cold Rolled'];
 
 // ── PRODUCT CATALOG from Cheat Sheet ──────────────────
 // Flat sheets: key = "gauge|WxH", value = actual weight per sheet (lbs)
@@ -830,10 +830,13 @@ const LEGACY_CAT_KEYS = { 'Coil Stock (1x120)': 'Hanger Strap (1x120)' };
 let CATEGORY_DISPLAY_NAMES = {};
 function catLabel(cat){ return CATEGORY_DISPLAY_NAMES[cat] || cat; }
 
-function getProductWeight(cat,gauge,size,qty){
+function getProductWeight(cat,gauge,size,qty,type){
   qty=parseFloat(qty)||1;
-  const g=String(gauge).replace('ga','').trim();
+  let g=String(gauge).replace('ga','').trim();
   const s=String(size).trim();
+  // Cold Rolled has no zinc, so it's lighter. Used for any gauge with a "CR"
+  // figure in GA_LBS_PER_SQFT (only 16 so far); others use the normal weight.
+  if(cat==='Flat Sheet' && _isCRType(type) && GA_LBS_PER_SQFT[g+'CR']) g+='CR';
   if(cat==='Flat Sheet'){
     const key=`${g}|${s.replace(' x ','x').replace('×','x')}`;
     const wt=SHEET_WEIGHTS[key]||SHEET_WEIGHTS[g+'CR|'+s.replace(' x ','x')]||0;
@@ -1376,7 +1379,7 @@ async function sbLoadState() {
             case 'mgmt_users':       state.adminConfig.mgmtUsers = val; break;
             case 'rain_start_hour':  state.adminConfig.rainStartHour = val; break;
             case 'acknowledged_gaps': state.adminConfig.acknowledgedGaps = val; break;
-            case 'types':             state.adminConfig.types = val; break;
+            case 'types':             state.adminConfig.types = withColdRolled(val); break;
             case 'inventory_last_import': state.adminConfig.inventoryLastImport = val; break; // written by inventory.html
             case 'category_names': {const cn=typeof val==='string'?JSON.parse(val):val;if(cn&&typeof cn==='object')Object.assign(CATEGORY_DISPLAY_NAMES,cn);} break;
             case 'linear_weights': {const lw=typeof val==='string'?JSON.parse(val):val;if(lw&&typeof lw==='object'){Object.assign(LINEAR_WEIGHTS,lw);console.log('[adminConfig] loaded linear_weights, keys:',Object.keys(lw).length);}} break;
@@ -2518,7 +2521,7 @@ function addLI(data){
       </select>
     </div>
     <div class="field"><label class="lbl">Material Type</label>
-      <select class="li-type"><option value="">—</option>${[...new Set([...getTypes(),'Cold Rolled',...(data&&data.type?[data.type]:[])])].map(t=>`<option${data&&data.type===t?' selected':''}>${t}</option>`).join('')}</select></div>
+      <select class="li-type" onchange="liTypeChange('${n}')"><option value="">—</option>${[...new Set([...getTypes(),...(data&&data.type?[data.type]:[])])].map(t=>`<option${data&&data.type===t?' selected':''}>${t}</option>`).join('')}</select></div>
     <div class="field"><label class="lbl"><span class="li-gauge-label">Gauge</span></label>
       <select class="li-gauge" onchange="liGaugeChange('${n}',this.value)">
         <option value="">Select gauge...</option>
@@ -2694,7 +2697,7 @@ function liSizeChange(n, size, preWtUnit=null){
   const srcEl=document.getElementById(`li-wt-src-${n}`);
   const bndlHint=document.getElementById(`li-bndl-hint-${n}`);
   // Lookup weight per unit
-  const wpu=getProductWeight(cat,gauge,size,1);
+  const wpu=getProductWeight(cat,gauge,size,1,el.querySelector('.li-type')?.value);
   const bsz=getBundleSize(cat,gauge,size);
   const hwPkg=cat==='Other / Hardware'?HARDWARE_PACKAGING[size]||null:null;
   if(preWtUnit!==null&&preWtUnit>0){
@@ -2709,6 +2712,16 @@ function liSizeChange(n, size, preWtUnit=null){
   }
   if(bndlHint){bndlHint.textContent=bsz?`Bundle = ${bsz} pcs`:hwPkg?`Pkg: ${hwPkg}`:'';}
   liRecalcWeight(n);
+}
+
+// Switching to or from Cold Rolled changes the standard weight. Only replaces a
+// standard weight — one typed in by hand is left alone.
+function liTypeChange(n){
+  const el=document.getElementById(`li-${n}`);if(!el)return;
+  const v=s=>el.querySelector(s).value;
+  const cur=parseFloat(v('.li-wtunit'))||0;
+  const std=['','Cold Rolled'].map(t=>getProductWeight(v('.li-cat'),v('.li-gauge'),v('.li-size'),1,t));
+  if(std[0]!==std[1] && (!cur || std.some(w=>Math.abs(w-cur)<0.011))) liSizeChange(n,v('.li-size'));
 }
 
 // ── Standalone weight calculator for specialty/custom flat-sheet cuts ─────
@@ -3444,7 +3457,7 @@ function stockKeyFor(item){
   const g=_stockGauge(gRaw), d=parseSheetDims(item.size||qb.size);
   if(!g || !d) return {unchecked:true};
   // Cold rolled sits in Inv. Sheets (bundle type CR) — its own pool, never stainless or galvanized
-  if(isColdRolled(notes) || /CR/i.test(gRaw) || /cold[\s-]?roll/i.test(item.type||'')){
+  if(isColdRolled(notes) || /CR/i.test(gRaw) || _isCRType(item.type)){
     const size=`${d.w}x${d.l}`, crKey=`${g}|${size}`;
     if(!METAL_FULL_SIZES.has(size) && !(_invStock && _invStock.sheets[crKey]?.cr)) return {unchecked:true};
     return {key:crKey,coat:'cr',label:`${g} ga ${size} ${STOCK_COAT_LABEL.cr}`};
@@ -5319,7 +5332,7 @@ function getWOWeight(woId){
     const w = parseFloat(i.weight)||0;
     if(w) return s+w;
     // Fall back to estimated weight from product/gauge/size when not set
-    return s+(getProductWeight(i.productCat||i.type,i.gauge,i.size,i.qty)||0);
+    return s+(getProductWeight(i.productCat||i.type,i.gauge,i.size,i.qty,i.type)||0);
   },0);
 }
 
@@ -5706,7 +5719,13 @@ function cancelEdit(){
 function getCustomers(){ return(state.adminConfig&&state.adminConfig.customers)||[]; }
 function getOperators(){ return(state.adminConfig&&state.adminConfig.operators)||['Joel','Dan','Ed','Evril','Nick W','Julio','Andrew','Nick C','Chris']; }
 function getStations(){ return(state.adminConfig&&state.adminConfig.stations)||['IOWA','SHEAR','IOWA → SHEAR','IOWA → SHEAR → BREAK','SLIP','DRIVE','BREAK','SHEAR → BREAK','PLENUMS','PICK / PULL','STANDING S','RETURN AIR FRAMES','ROLLERS','OTHER']; }
-function getTypes(){ return(state.adminConfig&&state.adminConfig.types)||['Stainless','Galvanized','Galvaneel','Aluminum']; }
+function getTypes(){ return(state.adminConfig&&state.adminConfig.types)||TYPES; }
+// Cold Rolled is a standard material type. Lists saved before it existed get it
+// added on load (kept for good the next time the list is edited in Settings).
+// A renamed entry ("CR", "Cold Roll") counts, so it never shows up twice.
+const _isCRType = t => /^\s*CR\s*$|cold[\s-]?roll/i.test(t||'');
+function withColdRolled(types){ return Array.isArray(types) && !types.some(_isCRType) ? [...types,'Cold Rolled'] : types; }
+function coldRolledType(){ return getTypes().find(_isCRType) || 'Cold Rolled'; }
 function getStationDefault(op){ const d=(state.adminConfig&&state.adminConfig.stationDefaults)||{Joel:'IOWA',Dan:'SHEAR',Ed:'SLIP / DRIVE',Evril:'PLENUMS'}; return d[op]||''; }
 function getMgmtUsers(){ return(state.adminConfig&&state.adminConfig.mgmtUsers)||['Andrew','Nick C','Chris']; }
 function initAdminConfig(){
@@ -5714,7 +5733,7 @@ function initAdminConfig(){
   if(!state.adminConfig.operators)state.adminConfig.operators=['Joel','Dan','Ed','Evril','Nick W','Julio','Andrew','Nick C','Chris'];
   if(!state.adminConfig.stationDefaults)state.adminConfig.stationDefaults={Joel:'IOWA',Dan:'SHEAR',Ed:'SLIP / DRIVE',Evril:'PLENUMS'};
   if(!state.adminConfig.stations)state.adminConfig.stations=['IOWA','SHEAR','IOWA → SHEAR','IOWA → SHEAR → BREAK','SLIP','DRIVE','BREAK','SHEAR → BREAK','PLENUMS','PICK / PULL','STANDING S','RETURN AIR FRAMES','ROLLERS','OTHER'];
-  if(!state.adminConfig.types)state.adminConfig.types=['Stainless','Galvanized','Galvaneel','Aluminum'];
+  state.adminConfig.types=withColdRolled(state.adminConfig.types||[...TYPES]);
   if(!state.adminConfig.mgmtUsers)state.adminConfig.mgmtUsers=['Andrew','Nick C','Chris'];
   // Customers now live in adminConfig — seeded from snap on first load
   if(!state.adminConfig.customers||!state.adminConfig.customers.length){
@@ -7780,7 +7799,7 @@ async function _loadHistWeights(ids){
     results.flat().forEach(li => {
       const w = parseFloat(li.weight) || 0;
       const cat = (typeof LEGACY_CAT_KEYS!=='undefined' && LEGACY_CAT_KEYS[li.product_cat]) || li.product_cat;
-      sums[li.wo_id] = (sums[li.wo_id]||0) + (w || getProductWeight(cat||li.type, li.gauge, li.size, li.qty) || 0);
+      sums[li.wo_id] = (sums[li.wo_id]||0) + (w || getProductWeight(cat||li.type, li.gauge, li.size, li.qty, li.type) || 0);
     });
     Object.assign(_histWeights, sums);
   } catch(e){
@@ -12993,7 +13012,7 @@ function qbMaterial(cat, desc){
   const d=(desc||'').toLowerCase();
   // NonGlvSht is everything that isn't galvanized — cold rolled and aluminum
   // too — so read the description before falling back to Stainless.
-  if(isColdRolled(desc))return'Cold Rolled';
+  if(isColdRolled(desc))return coldRolledType();
   if(cat==='NonGlvSht'&&d.includes('alum'))return'Aluminum';
   if(cat==='NonGlvSht'||d.includes('stainless')||d.includes('ss'))return'Stainless';
   if(d.includes('alum'))return'Aluminum';
