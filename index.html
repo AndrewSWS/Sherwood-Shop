@@ -1377,6 +1377,7 @@ async function sbLoadState() {
             case 'rain_start_hour':  state.adminConfig.rainStartHour = val; break;
             case 'acknowledged_gaps': state.adminConfig.acknowledgedGaps = val; break;
             case 'types':             state.adminConfig.types = val; break;
+            case 'inventory_last_import': state.adminConfig.inventoryLastImport = val; break; // written by inventory.html
             case 'category_names': {const cn=typeof val==='string'?JSON.parse(val):val;if(cn&&typeof cn==='object')Object.assign(CATEGORY_DISPLAY_NAMES,cn);} break;
             case 'linear_weights': {const lw=typeof val==='string'?JSON.parse(val):val;if(lw&&typeof lw==='object'){Object.assign(LINEAR_WEIGHTS,lw);console.log('[adminConfig] loaded linear_weights, keys:',Object.keys(lw).length);}} break;
             case 'sheet_weights':  {const sw=typeof val==='string'?JSON.parse(val):val;if(sw&&typeof sw==='object')Object.assign(SHEET_WEIGHTS,sw);} break;
@@ -1529,6 +1530,7 @@ async function _sbPollTick() {
     if (ok) {
       if (res !== 'unchanged') {
         _pollNeedsRender = true;
+        if (state.activeView==='create') refreshStockFlags(); // another order or a new inventory import came in
         // Save fresh state to localStorage as backup
         try { localStorage.setItem('kzn_state', JSON.stringify(state)); } catch(e){}
       }
@@ -2508,6 +2510,7 @@ function addLI(data){
     </div>
   </div>
   <div id="li-stockfill-${n}" style="display:none;margin:-2px 0 8px;padding:6px 10px;background:#e8f2fa;border:1px solid #b5d4f4;border-radius:var(--rad);font-size:11px;color:#185FA5"></div>
+  <div class="li-stockchk" style="display:none"></div>
   <div style="display:grid;grid-template-columns:1.4fr 1fr 1.4fr 0.8fr 0.8fr;gap:8px;margin-bottom:8px">
     <div class="field"><label class="lbl">Product Category</label>
       <select class="li-cat" onchange="liCatChange('${n}',this.value)">
@@ -2580,6 +2583,7 @@ function addLI(data){
   }
   // Populate gauge dropdown for initial category
   liCatChange(n, initCat, initGauge, initSize, data?data.qty||1:1, data?data.wtUnit||0:0);
+  scheduleStockFlags();
 }
 
 function liSaveWaiting(n, vendor) {
@@ -2905,6 +2909,7 @@ function checkLIEmpty(){
   const c=document.getElementById('li-container');
   const e=document.getElementById('li-empty');
   if(c&&e)e.style.display=c.children.length===0?'block':'none';
+  scheduleStockFlags();
 }
 
 function getLIs(){
@@ -3070,6 +3075,7 @@ function setStockFill(n,r,qty){
       +`<span onclick="clearStockFill('${n}')" style="cursor:pointer;font-weight:700">✕</span>`;
   }
   toast(`✓ Will pull ${qty} from WO #${r.wo.woNum}`);
+  scheduleStockFlags();
 }
 
 function clearStockFill(n){
@@ -3078,6 +3084,7 @@ function clearStockFill(n){
   delete el.dataset.stockFill;
   const badge=document.getElementById('li-stockfill-'+n);
   if(badge){badge.style.display='none';badge.innerHTML='';}
+  scheduleStockFlags();
 }
 
 // Called after a line item has a real _dbId (post-save) to actually commit any
@@ -3333,6 +3340,263 @@ async function submitNewStockItem(){
   renderStockView(document.getElementById('stock-search')?.value||'');
 }
 
+// ══════════════════════════════════════════════════════
+// STOCK CHECK — flags a line when all open orders together use up the sheets
+// ══════════════════════════════════════════════════════
+// Covers flat sheets: galvanized (inventory_sheets) plus stainless, aluminum,
+// diamond plate and galvanneal (inventory_alum_stain, matched on material +
+// gauge + size — that tab has no grade/alloy). Free = on hand, minus the same item
+// on every other open order, minus anything completed/shipped since the last
+// inventory import (Excel hasn't caught up with those yet).
+// Never blocks a save. Anything it can't match says "not checked", never "OK".
+//
+// Stocked sizes and which coating a plain order means — mirrors FILTER_RULES in
+// forecast.html. 'any' = that size isn't split by coating. A size listed here
+// but missing from inventory means zero on hand (inventory drops 0-pc rows).
+const STOCK_SIZES = {
+  '28|36x96':'any','28|48x96':'any',
+  '26|36x96':'any','26|48x96':'std','26|48x120':'std','26|60x120':'std','26|60x96':'g90',
+  '24|36x96':'any','24|48x96':'std','24|48x120':'std','24|60x120':'std',
+  '22|48x96':'std','22|48x120':'std','22|60x120':'std',
+  '20|48x96':'g90','20|48x120':'g90','20|60x120':'g90',
+  '18|48x96':'std','18|48x120':'std','18|60x120':'std',
+  '16|48x96':'g90','16|48x120':'g90','16|60x120':'g90',
+  '14|48x96':'any','14|48x120':'any','12|48x120':'any','12|60x120':'any',
+  '11|48x120':'any','10|48x120':'any','10|60x120':'any'
+};
+const STOCK_COAT_LABEL = {std:'Standard',g90:'G90',cr:'CR',gr50:'Grade 50',ws:'w/s or wavy',any:''};
+// Alum/SS tab: full-sheet sizes. One of these missing from inventory = zero on
+// hand; any other missing size is treated as a custom cut and not checked.
+const METAL_FULL_SIZES = new Set(['36x96','36x120','48x96','48x120','48x144','60x96','60x120','60x144']);
+const METAL_LABEL = {stain:'Stainless',alum:'Aluminum',diam:'Aluminum Diamond',gvnl:'Galvanneal'};
+// '16 ga' → '16', '.040' / '0.04' → '.040'
+function _stockGauge(v){
+  const m=String(v||'').match(/^\s*(\d*\.\d+|\d+)/); if(!m) return '';
+  return m[1].includes('.') ? parseFloat(m[1]).toFixed(3).replace(/^0/,'') : m[1];
+}
+const _INV_STOCK_TTL = 30*60*1000; // safety refresh; a new import refreshes it sooner
+let _invStock = null;        // {sheets:{'26|48x96':{std:n,g90:n}}, coils:{'26|48':{std:lbs}}, stamp, at}
+let _invStockLoading = false, _invStockFailedAt = 0, _stockFlagTimer = null;
+
+function _invImportAt(){ return state.adminConfig?.inventoryLastImport?.at || ''; }
+
+// One read of inventory_sheets (5 small fields per row) and the much smaller
+// inventory_alum_stain (4 fields), only while an order form is open, and again only after a new import or 30 minutes.
+async function _loadInvStock(){
+  const stamp=_invImportAt();
+  if(_invStock && _invStock.stamp===stamp && Date.now()-_invStock.at<_INV_STOCK_TTL) return;
+  if(_invStockLoading || Date.now()-_invStockFailedAt<60000) return;
+  _invStockLoading=true;
+  const [rows,metalRows]=await Promise.all([_sbGetAll('inventory_sheets','select=gauge:data->>gauge,size:data->>size,pcs:data->>pcs,bundle:data->>bundle,price:data->>price&order=bundle_num.asc').catch(()=>null),
+    _sbGet('inventory_alum_stain','select=type:data->>type,gauge:data->>gauge,size:data->>size,pcs:data->>pcs').catch(()=>null)]);
+  _invStockLoading=false;
+  // Empty, or cut off on a page boundary, is a failed read — never "zero stock"
+  if(!rows || !rows.length || rows.length%1000===0){ _invStock=null; _invStockFailedAt=Date.now(); refreshStockFlags(); return; }
+  _invStockFailedAt=0;
+  const sheets={}, coils={};
+  rows.forEach(r=>{
+    const g=(String(r.gauge||'').match(/^\s*(\d+)/)||[])[1];
+    const b=String(r.bundle||''), n=parseFloat(r.pcs)||0;
+    if(!g || n<=0 || /perf|gvnl/i.test(b)) return;
+    const coat=/w\/s|wavy/i.test(b)?'ws':/grade|\bgr\.?\s?50/i.test(b)?'gr50':/\bCR\b/i.test(b)?'cr':/G-?\s?90/i.test(b)?'g90':'std';
+    const d=parseSheetDims(r.size), isSheet=/x|×/i.test(r.size||'');
+    const add=(o,k)=>{ if(!o[k])o[k]={}; o[k][coat]=(o[k][coat]||0)+n; };
+    if(isSheet && d){ if(parseFloat(r.price)>0) add(sheets,`${g}|${d.w}x${d.l}`); } // price 0 skipped, same as Forecast
+    else if(!isSheet && parseFloat(r.size)) add(coils,`${g}|${parseFloat(r.size)}`); // coil "pcs" is lbs
+  });
+  const metalsOk=!!(metalRows&&metalRows.length);
+  (metalRows||[]).forEach(r=>{
+    const t=String(r.type||''), m=/perf/i.test(t)?'':/diam/i.test(t)?'diam':/alum/i.test(t)?'alum':/stain/i.test(t)?'stain':/gvnl|galvan+eal/i.test(t)?'gvnl':'';
+    const g=_stockGauge(r.gauge), d=parseSheetDims(r.size), n=parseFloat(String(r.pcs||'').replace(/,/g,''))||0;
+    if(!m||!g||!d||n<=0) return;
+    const k=`${m}:${g}|${d.w}x${d.l}`;
+    if(!sheets[k])sheets[k]={}; sheets[k].std=(sheets[k].std||0)+n;
+  });
+  // If only the Alum/SS read failed, galvanized still works; try again in a minute
+  _invStock={sheets,coils,metalsOk,stamp,at:metalsOk?Date.now():Date.now()-_INV_STOCK_TTL+60000};
+  refreshStockFlags();
+}
+
+// '' = galvanized. The QB import labels every NonGlvSht item "Stainless", aluminum
+// included, so the QB description in the notes wins over the Material Type box.
+function _stockMetal(type,notes,g){
+  const qbCode=(notes.match(/^([A-Za-z]+):/)||[])[1]||'', t=String(type||'');
+  if(/galvan+eal|galvaneel|gvnl/i.test(notes+' '+t)) return 'gvnl';
+  if(/^GlvSht$/i.test(qbCode)) return '';
+  if(/\bdiam(ond)?\b|tread ?plate/i.test(notes)) return 'diam';
+  if(/\balum/i.test(notes)) return 'alum';
+  if(/\bstain/i.test(notes)) return 'stain';
+  if(/^NonGlvSht$/i.test(qbCode)) return /\b(3003|5052|6061|1100)\b/.test(notes)||g.includes('.')?'alum':/alum/i.test(t)?'alum':'stain';
+  return /alum/i.test(t)?'alum':/stain/i.test(t)?'stain':'';
+}
+
+// Which stock pool a line draws from: {key,coat,label}, {coil:true}, {unchecked:true}, or null (not a flat sheet)
+function stockKeyFor(item){
+  if(!item || item.productCat!=='Flat Sheet') return null;
+  const notes=String(item.notes||'');
+  if(/IOWA/i.test(item.station||'')) return {coil:true}; // run off a coil, not pulled from sheets
+  if(/\bperf/i.test(notes)) return {unchecked:true};
+  // QB lines whose size isn't in the dropdown load blank — fall back to the QB description kept in the notes
+  const qbDesc=(notes.match(/^[A-Za-z]+:[^\s(]+\s*\(([^)]*)\)/)||[])[1]||'';
+  const qb=qbDesc?qbParseDesc(qbDesc.replace(/'/g,'"')):{gauge:'',size:''};
+  const gRaw=String(item.gauge||qb.gauge||'');
+  const g=_stockGauge(gRaw), d=parseSheetDims(item.size||qb.size);
+  if(!g || !d) return {unchecked:true};
+  const metal=_stockMetal(item.type,notes,g);
+  if(metal){
+    const mSize=`${d.w}x${d.l}`, mKey=`${metal}:${g}|${mSize}`;
+    if(!METAL_FULL_SIZES.has(mSize) && !(_invStock && _invStock.sheets[mKey])) return {unchecked:true};
+    return {key:mKey,coat:'any',metal,label:`${METAL_LABEL[metal]} ${g.includes('.')?g:g+' ga'} ${mSize}`};
+  }
+  const key=`${g}|${d.w}x${d.l}`;
+  if(!STOCK_SIZES[key] && !(_invStock && _invStock.sheets[key])) return {unchecked:true}; // custom cut / not a stocked size
+  let coat=STOCK_SIZES[key]||'any';
+  if(coat!=='any'){
+    if(/\b(gr|grade)[\s.-]*50\b/i.test(notes)) coat='gr50';
+    else if(/CR/i.test(gRaw) || /\bCR\b/.test(qbDesc)) coat='cr';
+    else if(/\bG[\s-]?90/i.test(notes)) coat='g90';
+  }
+  return {key,coat,label:`${g} ga ${d.w}x${d.l}${coat==='any'?'':' '+STOCK_COAT_LABEL[coat]}`};
+}
+
+// Pieces still to come out of raw sheets (qty minus anything filled from Fabricated Stock)
+function _stockNetQty(item){
+  const id=item._dbId, qty=parseFloat(item.qty)||0;
+  const filled=id?(window._stockUsage||[]).filter(u=>String(u.consuming_line_item_id)===String(id)).reduce((s,u)=>s+(parseFloat(u.qty_used)||0),0):0;
+  return Math.max(0, qty-Math.max(filled, parseFloat(item._stockFill?.qty)||0));
+}
+
+// Does this saved line still take from the imported count?
+function _stockStillCounts(wo,item,today,importMs){
+  if(item.status==='Complete') return Date.parse(item.completedAt||'')>importMs;
+  const gone=wo.delivered?(wo.deliveredAt||wo.delivery):(wo.isPickup&&wo.pickupDate)?(wo.pickupDate<today?wo.pickupDate:''):(wo.delivery&&wo.delivery<today?wo.delivery:'');
+  if(!wo.delivered && !gone) return true; // open order
+  const t=String(gone||''); // shipped but never marked complete
+  return Date.parse(t.length===10?t+'T23:59:59':t)>importMs;
+}
+
+// Check a set of lines as one order. Lines for the same item share what's free, top to bottom.
+function checkStockLines(lines, excludeWoId){
+  const keys=lines.map(stockKeyFor);
+  if(!_invStock) return keys.map(k=>k&&{...k,status:k.key?'noinv':k.coil?'coil':'unchecked'});
+  const today=localISO(new Date());
+  const importMs=Date.parse(_invImportAt())||Infinity;
+  const wanted=new Set(keys.filter(k=>k&&k.key).map(k=>k.key));
+  const used={}; // 'key|coat' → {qty, orders:[{woNum,customer,qty}]}
+  if(wanted.size) state.wos.forEach(wo=>{
+    if(wo.isStock || String(wo.id)===String(excludeWoId)) return;
+    (wo.items||[]).forEach(item=>{
+      const k=stockKeyFor(item);
+      if(!k || !k.key || !wanted.has(k.key) || !_stockStillCounts(wo,item,today,importMs)) return;
+      const q=_stockNetQty(item); if(!q) return;
+      const u=used[k.key+'|'+k.coat]||(used[k.key+'|'+k.coat]={qty:0,orders:[]});
+      u.qty+=q;
+      const o=u.orders.find(x=>x.id===wo.id);
+      if(o) o.qty+=q; else u.orders.push({id:wo.id,woNum:wo.woNum,customer:wo.customer,qty:q});
+    });
+  });
+  const onHand=(key,coat)=>{ const p=_invStock.sheets[key]||{}; return coat==='any'?Object.entries(p).reduce((s,[c,n])=>c==='ws'?s:s+n,0):(p[coat]||0); };
+  const taken={};
+  return lines.map((line,i)=>{
+    const k=keys[i];
+    if(!k) return null;
+    if(!k.key) return {...k,status:k.coil?'coil':'unchecked'};
+    if(k.metal && !_invStock.metalsOk) return {...k,status:'noinv',failed:true};
+    const need=_stockNetQty(line);
+    if(!need) return null;
+    const pool=k.key+'|'+k.coat, hand=onHand(k.key,k.coat), u=used[pool]||{qty:0,orders:[]}, prior=taken[pool]||0;
+    taken[pool]=prior+need;
+    const left=hand-u.qty-prior-need;
+    const other=Object.keys(_invStock.sheets[k.key]||{}).filter(c=>c!==k.coat&&(k.coat!=='any'||c==='ws'))
+      .map(c=>({label:STOCK_COAT_LABEL[c],n:onHand(k.key,c)-(used[k.key+'|'+c]?.qty||0)})).filter(o=>o.n>0);
+    // Same metal and size in other gauges — also exposes a 16 ga vs .050 style mismatch
+    const otherGa=!k.metal?[]:Object.keys(_invStock.sheets).filter(x=>x!==k.key&&x.startsWith(k.metal+':')&&x.split('|')[1]===k.key.split('|')[1])
+      .map(x=>({label:x.split('|')[0].split(':')[1],n:onHand(x,'any')})).filter(o=>o.n>0).sort((a,b)=>parseFloat(a.label)-parseFloat(b.label));
+    const [g,size]=k.key.split('|'), width=size.split('x')[0], cp=_invStock.coils[g+'|'+width]||{};
+    const coilLbs=k.coat==='any'?Object.values(cp).reduce((s,n)=>s+n,0):(cp[k.coat]||0);
+    return {...k,status:left<0?'out':left===0?'last':'ok',need,hand,prior,left,short:Math.min(need,-left),
+      usedQty:u.qty,orders:u.orders.slice().sort((a,b)=>b.qty-a.qty),other,otherGa,coilLbs,width};
+  });
+}
+
+// Text added to the "saved" message when an order goes in short
+function stockWarnText(items, woId){
+  const bad=checkStockLines(items.filter(i=>i.status!=='Complete'),woId).filter(r=>r&&r.status==='out');
+  return bad.length?` — ⛔ out of stock: ${bad.map(r=>`${r.label} (short ${r.short.toLocaleString()})`).join(', ')}`:'';
+}
+
+function _readStockLine(el){
+  const v=s=>el.querySelector(s)?.value||'';
+  let fill=null; try{ fill=el.dataset.stockFill?JSON.parse(el.dataset.stockFill):null; }catch(e){}
+  return {productCat:v('.li-cat'),type:v('.li-type'),gauge:v('.li-gauge'),size:v('.li-size'),qty:v('.li-qty'),
+    station:v('.li-station'),notes:v('.li-notes'),_dbId:el.dataset.liDbId||null,_stockFill:fill};
+}
+
+function scheduleStockFlags(){ clearTimeout(_stockFlagTimer); _stockFlagTimer=setTimeout(refreshStockFlags,150); }
+
+function refreshStockFlags(){
+  let els=[...document.querySelectorAll('#li-container .li-block')];
+  if(!els.length) return;
+  const isStockWO=(document.getElementById('f-stock')||document.getElementById('e-stock'))?.checked;
+  const editWO=window._editingWOId?state.wos.find(w=>w.id===window._editingWOId):null;
+  // Finished lines and internal stock orders don't need a flag
+  els=els.filter(el=>{
+    const done=editWO&&(editWO.items||[]).find(i=>String(i.id)===el.dataset.itemId)?.status==='Complete';
+    if(isStockWO||done){ const b=el.querySelector('.li-stockchk'); if(b)b.style.display='none'; return false; }
+    return true;
+  });
+  if(!els.length) return;
+  _loadInvStock();
+  const res=checkStockLines(els.map(_readStockLine), window._editingWOId);
+  els.forEach((el,i)=>_renderStockFlag(el,res[i]));
+}
+
+function _renderStockFlag(el,r){
+  const box=el.querySelector('.li-stockchk'); if(!box) return;
+  if(!r){ box.style.display='none'; box.innerHTML=''; return; }
+  const n=el.id.replace('li-',''), num=x=>Math.round(x).toLocaleString();
+  const quiet=(t,col='var(--text3)')=>{ box.style.cssText=`margin:-2px 0 8px;font-size:11px;color:${col}`; box.innerHTML=t; };
+  if(r.status==='noinv') return quiet(r.failed||_invStockFailedAt?'Couldn\'t load inventory — stock not checked':'Checking stock…');
+  if(r.status==='coil') return quiet('Runs from coil (IOWA) — sheet stock not checked');
+  if(r.status==='unchecked') return quiet('Stock not checked — custom size, perforated, or missing gauge/size');
+  if(r.status==='ok') return quiet(`✓ In stock — ${num(r.left)} left after this order`,'var(--green)');
+  const out=r.status==='out';
+  box.style.cssText=`margin:-2px 0 8px;padding:8px 12px;border-radius:var(--rad);font-size:12px;`+(out?'background:#fdecea;border:1px solid #e0524a;color:#8a2318':'background:#fff3cd;border:1px solid #f0ad4e;color:#856404');
+  const at=_invImportAt();
+  const wasOpen=box.querySelector('details')?.open;
+  const added=el.dataset.stockNeedAdded===r.label, waiting=el.querySelector('.li-waiting-chk')?.checked;
+  box.innerHTML=`<div style="font-weight:700;font-size:13px">${out?`⛔ Out of stock — short ${num(r.short)}`:'⚠ Takes the last of it — 0 left after this order'} <span style="font-weight:600">· ${escHtml(r.label)}</span></div>
+    <div style="margin-top:2px">${num(r.hand)} on hand · ${num(r.usedQty)} on other orders${r.prior?` · ${num(r.prior)} on lines above`:''} · this line needs ${num(r.need)}</div>
+    ${out&&r.other.length?`<div style="margin-top:2px">Also available: ${r.other.map(o=>`${num(o.n)} ${o.label}`).join(', ')}</div>`:''}
+    ${out&&r.otherGa.length?`<div style="margin-top:2px">Other gauges on hand in this size: ${r.otherGa.map(o=>`${o.label.includes('.')?o.label:o.label+' ga'} (${num(o.n)})`).join(', ')}</div>`:''}
+    ${out&&r.coilLbs?`<div style="margin-top:2px">Coil on hand: ${num(r.coilLbs)} lbs of ${r.key.split('|')[0]} ga ${r.width}" — set station to IOWA if running it</div>`:''}
+    ${r.orders.length?`<details style="margin-top:4px"${wasOpen?' open':''}><summary style="cursor:pointer;font-weight:600">See the ${r.orders.length===1?'other order':r.orders.length+' other orders'}</summary>${r.orders.map(o=>`<div style="padding:2px 0 0 14px">WO #${escHtml(o.woNum)} · ${escHtml(o.customer)} · ${num(o.qty)}</div>`).join('')}</details>`:''}
+    ${out?`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+      <button class="btn btn-xs stk-need"${added?' disabled':''}>${added?'✓ On Stock Needs':'🛒 Add to Stock Needs'}</button>
+      ${waiting?'':'<button class="btn btn-xs stk-wait">⏳ Mark Waiting on Material</button>'}
+    </div>`:''}
+    <div style="margin-top:4px;font-size:10px;opacity:.8">${at?'Inventory imported '+new Date(at).toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Inventory import time not recorded'}</div>`;
+  const need=box.querySelector('.stk-need'), wait=box.querySelector('.stk-wait');
+  if(need) need.onclick=()=>{
+    const wo=(document.getElementById('f-wonum')||document.getElementById('e-wonum'))?.value.trim();
+    const cust=(document.getElementById('f-cust')||document.getElementById('e-cust'))?.value.trim();
+    el.dataset.stockNeedAdded=r.label;
+    addStockNeed(`${r.label} — short ${num(r.short)}${wo?` (WO #${wo}${cust?' '+cust:''})`:''}`);
+    toast('✓ Added to Stock Needs');
+    refreshStockFlags();
+  };
+  if(wait) wait.onclick=()=>{
+    const chk=el.querySelector('.li-waiting-chk'); chk.checked=true;
+    liWaitingChange(n,chk); liSaveWaiting(n,'');
+    refreshStockFlags();
+  };
+}
+
+// Any edit to a line (qty, gauge, size, station, type, notes) re-runs the check
+['input','change'].forEach(ev=>document.addEventListener(ev,e=>{
+  if(e.target.closest && (e.target.closest('#li-container') || e.target.id==='f-stock' || e.target.id==='e-stock')) scheduleStockFlags();
+}));
+
 async function saveWO(){
   const woNum=document.getElementById('f-wonum').value.trim();
   const cust=document.getElementById('f-cust').value.trim();
@@ -3394,7 +3658,8 @@ async function saveWO(){
   state.wos.push(wo);saveState();
   window._suppressPoll = Date.now() + 15000; // block poll for 15s while Supabase writes
   sbCreateWO(wo).catch(e=>console.warn('sbCreateWO error',e));
-  toast(`✓ WO #${woNum} saved — ${items.length} line items`);
+  const _stockWarn = wo.isStock ? '' : stockWarnText(items, wo.id);
+  toast(`✓ WO #${woNum} saved — ${items.length} line items${_stockWarn}`, _stockWarn ? 8000 : 2500);
   renderCreate(document.getElementById('content'));updateBadges();
 }
 
@@ -3736,7 +4001,9 @@ async function mergeDupWO(existingId){
   if(newItems.length > addedCount) parts.push(`${newItems.length-addedCount} already in DB, skipped`);
   if(qtyUpdated.length) parts.push(`${qtyUpdated.length} qty${qtyUpdated.length!==1?'s':''} updated`);
   if(notesUpdated.length) parts.push(`${notesUpdated.length} note${notesUpdated.length!==1?'s':''} updated`);
-  toast(`✓ WO #${existing.woNum}: ${parts.join(', ') || 'no changes'}`);
+  // Merged-in lines skip the order form, so check them here
+  const _stockWarn = (addedCount && !existing.isStock) ? stockWarnText(existing.items, existing.id) : '';
+  toast(`✓ WO #${existing.woNum}: ${parts.join(', ') || 'no changes'}${_stockWarn}`, _stockWarn ? 8000 : 2500);
   renderCreate(document.getElementById('content'));
   updateBadges();
 
