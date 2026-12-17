@@ -2518,7 +2518,7 @@ function addLI(data){
       </select>
     </div>
     <div class="field"><label class="lbl">Material Type</label>
-      <select class="li-type"><option value="">—</option>${getTypes().map(t=>`<option${data&&data.type===t?' selected':''}>${t}</option>`).join('')}</select></div>
+      <select class="li-type"><option value="">—</option>${[...new Set([...getTypes(),'Cold Rolled',...(data&&data.type?[data.type]:[])])].map(t=>`<option${data&&data.type===t?' selected':''}>${t}</option>`).join('')}</select></div>
     <div class="field"><label class="lbl"><span class="li-gauge-label">Gauge</span></label>
       <select class="li-gauge" onchange="liGaugeChange('${n}',this.value)">
         <option value="">Select gauge...</option>
@@ -3364,7 +3364,7 @@ const STOCK_SIZES = {
   '14|48x96':'any','14|48x120':'any','12|48x120':'any','12|60x120':'any',
   '11|48x120':'any','10|48x120':'any','10|60x120':'any'
 };
-const STOCK_COAT_LABEL = {std:'Standard',g90:'G90',cr:'CR',gr50:'Grade 50',ws:'w/s or wavy',any:''};
+const STOCK_COAT_LABEL = {std:'Standard',g90:'G90',cr:'Cold Rolled',gr50:'Grade 50',ws:'w/s or wavy',any:''};
 // Alum/SS tab: full-sheet sizes. One of these missing from inventory = zero on
 // hand; any other missing size is treated as a custom cut and not checked.
 const METAL_FULL_SIZES = new Set(['36x96','36x120','48x96','48x120','48x144','60x96','60x120','60x144']);
@@ -3398,7 +3398,7 @@ async function _loadInvStock(){
     const g=(String(r.gauge||'').match(/^\s*(\d+)/)||[])[1];
     const b=String(r.bundle||''), n=parseFloat(r.pcs)||0;
     if(!g || n<=0 || /perf|gvnl/i.test(b)) return;
-    const coat=/w\/s|wavy/i.test(b)?'ws':/grade|\bgr\.?\s?50/i.test(b)?'gr50':/\bCR\b/i.test(b)?'cr':/G-?\s?90/i.test(b)?'g90':'std';
+    const coat=/w\/s|wavy/i.test(b)?'ws':/grade|\bgr\.?\s?50/i.test(b)?'gr50':isColdRolled(b)?'cr':/G-?\s?90/i.test(b)?'g90':'std';
     const d=parseSheetDims(r.size), isSheet=/x|×/i.test(r.size||'');
     const add=(o,k)=>{ if(!o[k])o[k]={}; o[k][coat]=(o[k][coat]||0)+n; };
     if(isSheet && d){ if(parseFloat(r.price)>0) add(sheets,`${g}|${d.w}x${d.l}`); } // price 0 skipped, same as Forecast
@@ -3418,15 +3418,16 @@ async function _loadInvStock(){
 }
 
 // '' = galvanized. The QB import labels every NonGlvSht item "Stainless", aluminum
-// included, so the QB description in the notes wins over the Material Type box.
+// included on older orders, so the QB description in the notes wins over the
+// Material Type box. '?' = QB says non-galvanized but not which metal — don't guess.
 function _stockMetal(type,notes,g){
   const qbCode=(notes.match(/^([A-Za-z]+):/)||[])[1]||'', t=String(type||'');
   if(/galvan+eal|galvaneel|gvnl/i.test(notes+' '+t)) return 'gvnl';
   if(/^GlvSht$/i.test(qbCode)) return '';
   if(/\bdiam(ond)?\b|tread ?plate/i.test(notes)) return 'diam';
   if(/\balum/i.test(notes)) return 'alum';
-  if(/\bstain/i.test(notes)) return 'stain';
-  if(/^NonGlvSht$/i.test(qbCode)) return /\b(3003|5052|6061|1100)\b/.test(notes)||g.includes('.')?'alum':/alum/i.test(t)?'alum':'stain';
+  if(/\bstain|\bS\.?S\b|\b(304|316|430)L?\b/i.test(notes)) return 'stain';
+  if(/^NonGlvSht$/i.test(qbCode)) return /\b(3003|5052|6061|1100)\b/.test(notes)||g.includes('.')?'alum':/alum/i.test(t)?'alum':'?';
   return /alum/i.test(t)?'alum':/stain/i.test(t)?'stain':'';
 }
 
@@ -3442,7 +3443,14 @@ function stockKeyFor(item){
   const gRaw=String(item.gauge||qb.gauge||'');
   const g=_stockGauge(gRaw), d=parseSheetDims(item.size||qb.size);
   if(!g || !d) return {unchecked:true};
+  // Cold rolled sits in Inv. Sheets (bundle type CR) — its own pool, never stainless or galvanized
+  if(isColdRolled(notes) || /CR/i.test(gRaw) || /cold[\s-]?roll/i.test(item.type||'')){
+    const size=`${d.w}x${d.l}`, crKey=`${g}|${size}`;
+    if(!METAL_FULL_SIZES.has(size) && !(_invStock && _invStock.sheets[crKey]?.cr)) return {unchecked:true};
+    return {key:crKey,coat:'cr',label:`${g} ga ${size} ${STOCK_COAT_LABEL.cr}`};
+  }
   const metal=_stockMetal(item.type,notes,g);
+  if(metal==='?') return {unchecked:true};
   if(metal){
     const mSize=`${d.w}x${d.l}`, mKey=`${metal}:${g}|${mSize}`;
     if(!METAL_FULL_SIZES.has(mSize) && !(_invStock && _invStock.sheets[mKey])) return {unchecked:true};
@@ -3453,7 +3461,6 @@ function stockKeyFor(item){
   let coat=STOCK_SIZES[key]||'any';
   if(coat!=='any'){
     if(/\b(gr|grade)[\s.-]*50\b/i.test(notes)) coat='gr50';
-    else if(/CR/i.test(gRaw) || /\bCR\b/.test(qbDesc)) coat='cr';
     else if(/\bG[\s-]?90/i.test(notes)) coat='g90';
   }
   return {key,coat,label:`${g} ga ${d.w}x${d.l}${coat==='any'?'':' '+STOCK_COAT_LABEL[coat]}`};
@@ -3495,7 +3502,7 @@ function checkStockLines(lines, excludeWoId){
       if(o) o.qty+=q; else u.orders.push({id:wo.id,woNum:wo.woNum,customer:wo.customer,qty:q});
     });
   });
-  const onHand=(key,coat)=>{ const p=_invStock.sheets[key]||{}; return coat==='any'?Object.entries(p).reduce((s,[c,n])=>c==='ws'?s:s+n,0):(p[coat]||0); };
+  const onHand=(key,coat)=>{ const p=_invStock.sheets[key]||{}; return coat==='any'?Object.entries(p).reduce((s,[c,n])=>c==='ws'||c==='cr'?s:s+n,0):(p[coat]||0); };
   const taken={};
   return lines.map((line,i)=>{
     const k=keys[i];
@@ -3507,13 +3514,13 @@ function checkStockLines(lines, excludeWoId){
     const pool=k.key+'|'+k.coat, hand=onHand(k.key,k.coat), u=used[pool]||{qty:0,orders:[]}, prior=taken[pool]||0;
     taken[pool]=prior+need;
     const left=hand-u.qty-prior-need;
-    const other=Object.keys(_invStock.sheets[k.key]||{}).filter(c=>c!==k.coat&&(k.coat!=='any'||c==='ws'))
+    const other=Object.keys(_invStock.sheets[k.key]||{}).filter(c=>c!==k.coat&&(k.coat!=='any'||c==='ws'||c==='cr'))
       .map(c=>({label:STOCK_COAT_LABEL[c],n:onHand(k.key,c)-(used[k.key+'|'+c]?.qty||0)})).filter(o=>o.n>0);
     // Same metal and size in other gauges — also exposes a 16 ga vs .050 style mismatch
     const otherGa=!k.metal?[]:Object.keys(_invStock.sheets).filter(x=>x!==k.key&&x.startsWith(k.metal+':')&&x.split('|')[1]===k.key.split('|')[1])
       .map(x=>({label:x.split('|')[0].split(':')[1],n:onHand(x,'any')})).filter(o=>o.n>0).sort((a,b)=>parseFloat(a.label)-parseFloat(b.label));
     const [g,size]=k.key.split('|'), width=size.split('x')[0], cp=_invStock.coils[g+'|'+width]||{};
-    const coilLbs=k.coat==='any'?Object.values(cp).reduce((s,n)=>s+n,0):(cp[k.coat]||0);
+    const coilLbs=k.coat==='any'?Object.entries(cp).reduce((s,[c,n])=>c==='cr'?s:s+n,0):(cp[k.coat]||0);
     return {...k,status:left<0?'out':left===0?'last':'ok',need,hand,prior,left,short:Math.min(need,-left),
       usedQty:u.qty,orders:u.orders.slice().sort((a,b)=>b.qty-a.qty),other,otherGa,coilLbs,width};
   });
@@ -3558,7 +3565,7 @@ function _renderStockFlag(el,r){
   const quiet=(t,col='var(--text3)')=>{ box.style.cssText=`margin:-2px 0 8px;font-size:11px;color:${col}`; box.innerHTML=t; };
   if(r.status==='noinv') return quiet(r.failed||_invStockFailedAt?'Couldn\'t load inventory — stock not checked':'Checking stock…');
   if(r.status==='coil') return quiet('Runs from coil (IOWA) — sheet stock not checked');
-  if(r.status==='unchecked') return quiet('Stock not checked — custom size, perforated, or missing gauge/size');
+  if(r.status==='unchecked') return quiet('Stock not checked — custom size, perforated, or material/gauge/size not recognized');
   if(r.status==='ok') return quiet(`✓ In stock — ${num(r.left)} left after this order`,'var(--green)');
   const out=r.status==='out';
   box.style.cssText=`margin:-2px 0 8px;padding:8px 12px;border-radius:var(--rad);font-size:12px;`+(out?'background:#fdecea;border:1px solid #e0524a;color:#8a2318':'background:#fff3cd;border:1px solid #f0ad4e;color:#856404');
@@ -12976,9 +12983,18 @@ const QB_CAT_MAP = {
   'Misc':      'Other / Hardware'
 };
 
+// "16 Ga. 60\" x 120\" CR", "NonGlvSht:CR1660120", "cold rolled"
+function isColdRolled(text){
+  return /\bCR\b|:CR\d/.test(text||'') || /cold[\s-]?roll/i.test(text||'');
+}
+
 // Detect material type from QB category + description
 function qbMaterial(cat, desc){
   const d=(desc||'').toLowerCase();
+  // NonGlvSht is everything that isn't galvanized — cold rolled and aluminum
+  // too — so read the description before falling back to Stainless.
+  if(isColdRolled(desc))return'Cold Rolled';
+  if(cat==='NonGlvSht'&&d.includes('alum'))return'Aluminum';
   if(cat==='NonGlvSht'||d.includes('stainless')||d.includes('ss'))return'Stainless';
   if(d.includes('alum'))return'Aluminum';
   if(d.includes('galvaneal')||d.includes('galvannealed')||cat==='GVNLCoil')return'Galvaneel';
